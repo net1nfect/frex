@@ -14,7 +14,12 @@ from pathlib import Path
 
 from frex.dispatcher.config import DispatchConfig, WorkerConfig
 from frex.dispatcher.protocol.client import FrexClient
-from frex.dispatcher.runtime.agent_loop import AgentBudget, AgentContext, AgentLoop
+from frex.dispatcher.runtime.agent_loop import (
+    AgentBudget,
+    AgentContext,
+    AgentLoop,
+    AgentOutcome,
+)
 from frex.dispatcher.runtime.containers import ContainerManager
 from frex.dispatcher.runtime.cancellation import TaskCancellation
 from frex.dispatcher.runtime.heartbeat import HeartbeatLease
@@ -352,10 +357,113 @@ def run_native_explore_task(
             checkpoint_path=checkpoint_path,
             resume=resume,
         )
-        outcome = AgentLoop(context).run(
-            f"Intent: {intent.description}\n\nInvestigate and report via "
-            "submit_result. Use the tools to run commands in the container."
+        fanout_config = getattr(explore_config, "fanout", None)
+        fanout_hosts = (
+            list(scope.domains)[: fanout_config.max_hosts]
+            if fanout_config is not None
+            and fanout_config.enabled
+            and scope is not None
+            and len(scope.domains) > 1
+            else []
         )
+
+        if not fanout_hosts:
+            outcome = AgentLoop(context).run(
+                f"Intent: {intent.description}\n\nInvestigate and report via "
+                "submit_result. Use the tools to run commands in the container."
+            )
+        else:
+            # Per-host fan-out: one child loop per scoped host. Facts go
+            # to the central graph through the shared executor sink;
+            # the fanout only orchestrates and enforces sub-budgets.
+            from frex.dispatcher.runtime.engagement import (
+                EngagementBudget as _EB,
+                EngagementLedger as _EL,
+            )
+            from frex.dispatcher.runtime.fanout import HostFanout
+
+            parent_ledger = engagement or _EL(_EB())
+            usage = {"tokens_in": 0, "tokens_out": 0, "cost": 0.0, "tool_calls": 0, "steps": 0}
+
+            def child_runner(host: str, sub_ledger) -> dict[str, Any]:
+                child_context = AgentContext(
+                    provider=provider,
+                    model=model_config.model,
+                    executor=executor,
+                    cancellation=cancellation,
+                    budget=AgentBudget(
+                        max_steps=fanout_config.per_host_max_steps,
+                        max_wall_seconds=explore_config.timeout,
+                    ),
+                    hint_fetcher=lambda: client.consume_hint_queue(project_id),
+                    cost_estimator=cost_estimator,
+                    on_event=publisher.emit,
+                    max_tokens=model_config.max_tokens,
+                    temperature=model_config.temperature,
+                    stream_tokens=False,
+                    tools_spec=tools_spec,
+                    system_prompt=system_prompt,
+                    state_summary_provider=state_summary,
+                    state_summary_interval=5,
+                    recent_window=6,
+                    effort_schedule=effort_for_step,
+                    permission_gate=permission_gate,
+                    engagement=sub_ledger,
+                    scope_reporter=unexamined_scope,
+                )
+                child = AgentLoop(child_context).run(
+                    f"Intent: {intent.description}\n\nFocus only on host {host}. "
+                    "Record concrete discoveries with submit_facts, then submit_result "
+                    "with a short description of what you found."
+                )
+                usage["tokens_in"] += child.tokens_in
+                usage["tokens_out"] += child.tokens_out
+                usage["cost"] += child.cost_usd
+                usage["tool_calls"] += child.tool_calls
+                usage["steps"] += child.steps
+                if child.status == "completed":
+                    payload = child.result or {}
+                    summary = str(
+                        payload.get("description") or payload.get("summary") or ""
+                    )
+                    return {"status": "completed", "summary": summary, "facts": []}
+                return {
+                    "status": "error" if child.status != "budget_exhausted" else "budget_exhausted",
+                    "summary": child.error or "",
+                    "facts": [],
+                }
+
+            report = HostFanout(
+                ledger=parent_ledger,
+                child_runner=child_runner,
+                max_workers=fanout_config.max_workers,
+                per_host=_EB(
+                    max_total_tool_calls=fanout_config.per_host_tool_calls,
+                ),
+                cancellation=cancellation,
+            ).run(fanout_hosts[: fanout_config.max_hosts])
+
+            pieces = [
+                f"{host}: {report.per_host.get(host, 'skipped')}"
+                + (f" — {report.summaries[host]}" if report.summaries.get(host) else "")
+                for host in fanout_hosts
+            ]
+            unvisited = list(scope.domains)[len(fanout_hosts):] + report.remaining_hosts
+            if unvisited:
+                pieces.append("not reached: " + ", ".join(unvisited))
+            outcome = AgentOutcome(
+                status="completed" if report.status == "completed" else "failed",
+                result={"description": "\n".join(pieces)} if report.status == "completed" else None,
+                error=None if report.status == "completed" else (
+                    report.stop_reason or "one or more hosts failed"
+                ),
+                model=model_config.model,
+                steps=usage["steps"],
+                tokens_in=usage["tokens_in"],
+                tokens_out=usage["tokens_out"],
+                cost_usd=usage["cost"],
+                tool_calls=usage["tool_calls"],
+            )
 
         # One run row summarises the whole loop, carrying the token and
         # cost usage so the usage rollup reflects native tasks too.

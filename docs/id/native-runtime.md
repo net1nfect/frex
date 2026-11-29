@@ -125,9 +125,14 @@ bergantung pada output model — semuanya kode.
   model; saat batas tercapai loop berhenti dan melaporkan sisa batas
   serta host dalam scope yang belum diperiksa
   (`engagement.exhausted`).
-- **Fan-out** (`runtime/fanout.py`) — satu loop anak per host, masing-
-  masing dengan sub-budget turunan yang membebankan parent. Fact dikirim
-  ke satu sink pusat; host yang tak terjangkau dilaporkan.
+- **Fan-out** (`runtime/fanout.py`) — saat `tasks.explore.fanout.enabled`
+  dan scope proyek berisi lebih dari satu domain, explore menjalankan
+  satu loop anak per host. Tiap anak punya cap step sendiri dan
+  sub-budget tool call yang membebankan ledger engagement. Fact masuk ke
+  graph pusat lewat sink executor yang sama; host yang tak terjangkau
+  atau gagal dilaporkan dan task berstatus gagal-sebagian. Default
+  sekuensial (`max_workers: 1`) karena executor dan prompt approval
+  bersama belum dirancang untuk akses konkuren.
 - **Checkpoint/resume** (`runtime/checkpoint.py`) — cursor JSON atomik
   (messages, step, usage, ledger). Ditulis setelah setiap respons tool.
   Resume melanjutkan counter dan tidak menambahkan ulang system/task
@@ -148,6 +153,12 @@ tasks:
       max_estimated_cost_usd: 3.0
     checkpoint_path: /tmp/frex/engagement-checkpoint.json
     resume_from_checkpoint: true
+    fanout:
+      enabled: true          # butuh scope multi-domain
+      max_hosts: 8
+      max_workers: 1         # sekuensial kecuali tool dipastikan aman paralel
+      per_host_max_steps: 10
+      per_host_tool_calls: 20
 ```
 
 ## Verifikasi live (2026-11-27)

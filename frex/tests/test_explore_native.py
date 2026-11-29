@@ -164,23 +164,42 @@ def patch_common(monkeypatch):
     return native
 
 
-def run_native(monkeypatch, script, containers, client=None):
+def make_scoped_project(domains):
+    return SimpleNamespace(
+        project=SimpleNamespace(
+            id="proj_001",
+            scope=SimpleNamespace(
+                domains=domains,
+                cidrs=[],
+                exclude_domains=[],
+                exclude_cidrs=[],
+                notes="",
+            ),
+        ),
+        facts=[],
+        hints=[],
+    )
+
+def run_native(monkeypatch, script, containers, client=None, explore_extra=None, project=None):
     native = patch_common(monkeypatch)
     client = client or FakeClient()
     provider = ScriptedProvider(script)
     registry = FakeRegistry(provider, "qwen-local")
+
+    explore = {"timeout": 60, "native": True}
+    explore.update(explore_extra or {})
 
     # healthcheck passes
     containers.results.insert(0, (0, "ok", ""))
     outcome_value = native.run_native_explore_task(
         config=SimpleNamespace(
             runtime=SimpleNamespace(interval=5, healthcheck_timeout=5),
-            tasks=SimpleNamespace(explore=SimpleNamespace(timeout=60, native=True)),
+            tasks=SimpleNamespace(explore=SimpleNamespace(**explore)),
         ),
         client=client,
         container_manager=containers,
         registry=registry,
-        project=make_project(),
+        project=project or make_project(),
         intent=make_intent(),
         worker=make_worker(),
         cancellation=TaskCancellation(),
@@ -323,3 +342,139 @@ def test_native_explore_enforces_scope(monkeypatch):
         m for m in RecordingProvider.calls[1] if m.get("role") == "tool"
     )
     assert json.loads(tool_message["content"])["error"] == "scope"
+
+
+# ---------------------------------------------------------------- fan-out
+
+def _fanout_script(hosts):
+    script = []
+    for index, host in enumerate(hosts):
+        script.append(
+            Completion(
+                text=None,
+                tool_calls=[
+                    ToolCall(
+                        id=f"p{index}",
+                        name="run_command",
+                        arguments=json.dumps({"command": f"curl -s http://{host}/"}),
+                    )
+                ],
+                usage=Usage(tokens_in=50, tokens_out=10),
+            )
+        )
+        script.append(
+            Completion(
+                text=None,
+                tool_calls=[
+                    ToolCall(
+                        id=f"s{index}",
+                        name="submit_result",
+                        arguments=json.dumps({"result": {"description": f"{host} responded 200"}}),
+                    )
+                ],
+                usage=Usage(tokens_in=60, tokens_out=15),
+            )
+        )
+    return script
+
+def test_native_explore_fanout_per_host(monkeypatch):
+    from frex.dispatcher.config import FanoutConfig
+
+    hosts = ["a.test", "b.test"]
+    containers = FakeContainers(
+        [(0, "HTTP/1.1 200 OK", "") for _ in range(len(hosts))]
+    )
+    status, client = run_native(
+        monkeypatch,
+        _fanout_script(hosts),
+        containers,
+        explore_extra={"fanout": FanoutConfig(enabled=True, max_workers=1)},
+        project=make_scoped_project(hosts),
+    )
+    assert status == "success"
+    assert len(client.concludes) == 1
+    description = client.concludes[0]["description"]
+    assert "a.test: completed" in description
+    assert "b.test: completed" in description
+    # Per-host usage is aggregated into the single loop run row.
+    loop_run = client.runs[-1]
+    assert loop_run["tokens_in"] == 4 * 55  # two steps per host
+    assert client.releases == []
+
+def test_native_explore_fanout_cap_marks_partial_and_fails(monkeypatch):
+    from frex.dispatcher.config import FanoutConfig
+
+    hosts = ["a.test", "b.test", "c.test"]
+    # One canned exec per probe; the per-host tool cap (1) stops the
+    # child right after the probe and before submit_result.
+    containers = FakeContainers([(0, "200", "")] * 10)
+    looping = []
+    for i in range(3):
+        looping.append(
+            Completion(
+                text=None,
+                tool_calls=[
+                    ToolCall(
+                        id=f"p{i}",
+                        name="run_command",
+                        arguments=json.dumps({"command": "curl -s http://a.test/"}),
+                    )
+                ],
+                usage=Usage(tokens_in=10, tokens_out=5),
+            )
+        )
+    status, client = run_native(
+        monkeypatch,
+        looping,
+        containers,
+        explore_extra={
+            "fanout": FanoutConfig(
+                enabled=True, max_workers=1, per_host_tool_calls=1, per_host_max_steps=2
+            )
+        },
+        project=make_scoped_project(hosts),
+    )
+    assert status == "failed"
+    assert client.releases, "partial fan-out must release the lease"
+    assert client.concludes == []
+
+def test_native_explore_fanout_truncates_to_max_hosts(monkeypatch):
+    from frex.dispatcher.config import FanoutConfig
+
+    hosts = ["a.test", "b.test", "c.test"]
+    containers = FakeContainers([(0, "200", "")] * 4)
+    status, client = run_native(
+        monkeypatch,
+        _fanout_script(hosts[:2]),
+        containers,
+        explore_extra={"fanout": FanoutConfig(enabled=True, max_workers=1, max_hosts=2)},
+        project=make_scoped_project(hosts),
+    )
+    assert status == "success"
+    description = client.concludes[0]["description"]
+    assert "c.test" in description and "not reached" in description
+
+def test_native_explore_single_host_skips_fanout(monkeypatch):
+    from frex.dispatcher.config import FanoutConfig
+
+    tool_call = Completion(
+        text=None,
+        tool_calls=[
+            ToolCall(id="c0", name="run_command", arguments=json.dumps({"command": "curl -s http://a.test/"}))
+        ],
+        usage=Usage(tokens_in=10, tokens_out=5),
+    )
+    submit = Completion(
+        text=None,
+        tool_calls=[ToolCall(id="c1", name="submit_result", arguments=json.dumps({"result": {"description": "single host done"}}))],
+        usage=Usage(tokens_in=10, tokens_out=5),
+    )
+    status, client = run_native(
+        monkeypatch,
+        [tool_call, submit],
+        FakeContainers([(0, "200", "")]),
+        explore_extra={"fanout": FanoutConfig(enabled=True)},
+        project=make_scoped_project(["a.test"]),
+    )
+    assert status == "success"
+    assert client.concludes[0]["description"] == "single host done"

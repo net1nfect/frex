@@ -123,3 +123,12 @@ def test_checkpoint_and_resume_cursor(tmp_path):
     assert cursor["remaining"] == []
     data = json.loads(path.read_text())
     assert data["ledger"]["tool_calls"] == 2
+
+
+def test_fanout_budget_stopped_child_makes_report_partial():
+    def runner(host, ledger):
+        return {"status": "budget_exhausted", "facts": []}
+
+    report = HostFanout(child_runner=runner).run(["a.test"])
+    assert report.status == "partial"
+    assert report.per_host["a.test"] == "budget_exhausted"

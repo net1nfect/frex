@@ -125,9 +125,14 @@ on model output: they are code.
   `max_estimated_cost_usd`. The loop checks it before every model
   call; on a trip it stops and reports the remaining caps plus
   unexamined scoped hosts (`engagement.exhausted`).
-- **Fan-out** (`runtime/fanout.py`) — one child loop per host, each
-  with a derived per-host sub-budget that charges the parent. Facts
-  post to one central sink; unreached hosts are reported.
+- **Fan-out** (`runtime/fanout.py`) — when `tasks.explore.fanout.enabled`
+  and the project scope lists more than one domain, explore runs one
+  child loop per host. Each child has its own step cap and a tool-call
+  sub-budget charged to the engagement ledger. Facts go to the central
+  graph through the shared executor sink; unreached or failed hosts are
+  reported and the task fails as partial. Sequential by default
+  (`max_workers: 1`) because the shared executor and approval prompt
+  are not built for concurrent access.
 - **Checkpoint/resume** (`runtime/checkpoint.py`) — atomic JSON
   cursor (messages, step, usage, ledger). Written after every tool
   response. Resume continues counters and never re-adds the system or
@@ -148,6 +153,12 @@ tasks:
       max_estimated_cost_usd: 3.0
     checkpoint_path: /tmp/frex/engagement-checkpoint.json
     resume_from_checkpoint: true
+    fanout:
+      enabled: true          # needs a multi-domain scope
+      max_hosts: 8
+      max_workers: 1         # sequential unless you know the tools are safe to parallelise
+      per_host_max_steps: 10
+      per_host_tool_calls: 20
 ```
 
 ## Live verification (2026-11-27)

@@ -143,6 +143,24 @@ class EngagementConfig(BaseModel):
     max_estimated_cost_usd: float | None = Field(default=None, gt=0)
 
 
+class FanoutConfig(BaseModel):
+    """Per-host subagent fan-out for native explore.
+
+    enabled: when true AND the project scope lists more than one
+    domain, explore splits into one child loop per host. Each child
+    gets its own step cap and a tool-call sub-budget charged to the
+    engagement ledger. Disabled by default.
+    """
+
+    enabled: bool = False
+    max_hosts: int = Field(default=8, gt=0)
+    # Sequential by default: shared executor/gate/prompt channels are
+    # not designed for concurrent approval prompts. Raise deliberately.
+    max_workers: int = Field(default=1, gt=0)
+    per_host_max_steps: int = Field(default=10, gt=0)
+    per_host_tool_calls: int | None = Field(default=20, gt=0)
+
+
 class ExploreTaskConfig(BaseModel):
     timeout: int = Field(gt=0)
     conclude_timeout: int = Field(gt=0)
@@ -163,6 +181,8 @@ class ExploreTaskConfig(BaseModel):
     # restarting from zero (messages, step and usage carry over).
     checkpoint_path: str | None = None
     resume_from_checkpoint: bool = False
+    # Per-host fan-out (off by default; needs a multi-domain scope).
+    fanout: FanoutConfig | None = None
 
 
 class BootstrapTaskConfig(BaseModel):

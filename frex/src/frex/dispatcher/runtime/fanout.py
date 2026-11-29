@@ -31,12 +31,14 @@ class HostResult:
     status: str  # completed | error | budget_exhausted | skipped
     facts: list[dict[str, Any]] = field(default_factory=list)
     error: str | None = None
+    summary: str = ""
 
 
 @dataclass(slots=True)
 class FanoutReport:
     status: str  # completed | partial
     per_host: dict[str, str] = field(default_factory=dict)
+    summaries: dict[str, str] = field(default_factory=dict)
     facts_posted: int = 0
     remaining_hosts: list[str] = field(default_factory=list)
     stop_reason: str | None = None
@@ -45,6 +47,7 @@ class FanoutReport:
         return {
             "status": self.status,
             "per_host": dict(self.per_host),
+            "summaries": dict(self.summaries),
             "facts_posted": self.facts_posted,
             "remaining_hosts": list(self.remaining_hosts),
             "stop_reason": self.stop_reason,
@@ -83,7 +86,7 @@ class HostFanout:
         try:
             payload = self._child_runner(host, sub) or {}
         except Exception as exc:
-            LOG.warning("host child failed host=%s: %s", host, exc)
+            LOG.warning("host child failed host=%s: %s", host, exc, exc_info=True)
             return HostResult(host=host, status="error", error=str(exc))
         facts = [f for f in payload.get("facts", []) if isinstance(f, dict)]
         # Every fact is stamped with the host it was observed on, unless
@@ -91,7 +94,8 @@ class HostFanout:
         for fact in facts:
             fact.setdefault("host_key", host)
         status = str(payload.get("status", "completed"))
-        return HostResult(host=host, status=status, facts=facts)
+        summary = str(payload.get("summary", ""))[:1_000]
+        return HostResult(host=host, status=status, facts=facts, summary=summary)
 
     def _post(self, facts: list[dict[str, Any]]) -> int:
         if not facts or self._facts_sink is None:
@@ -131,7 +135,11 @@ class HostFanout:
                 host = futures[future]
                 result = future.result()
                 report.per_host[host] = result.status
-                if result.status == "error":
+                if result.summary:
+                    report.summaries[host] = result.summary
+                if result.status != "completed":
+                    # error or a per-host budget stop: the engagement is
+                    # incomplete, so the report must say partial.
                     report.status = "partial"
                 report.facts_posted += self._post(result.facts)
 
@@ -163,5 +171,6 @@ class HostFanout:
         return {
             "done": done,
             "remaining": list(report.get("remaining_hosts", [])),
+            "summaries": dict(report.get("summaries", {})),
             "ledger": data.get("ledger", {}),
         }
