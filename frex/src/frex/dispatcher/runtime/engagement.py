@@ -130,6 +130,16 @@ class EngagementLedger:
         )
         return EngagementLedger(sub_budget, parent=self)
 
+    def apply_snapshot(self, data: dict[str, Any]) -> None:
+        """Restore counters from a checkpoint. Only counters are taken;
+        the configured budget stays the code-side authority."""
+        with self._lock:
+            self._counters.tool_calls = int(data.get("tool_calls", 0))
+            self._counters.cost_usd = float(data.get("cost_usd", 0.0))
+            started = data.get("started_at")
+            if started is not None:
+                self._counters.started_at = float(started)
+
     # ------------------------------------------------------------ snapshot
 
     def snapshot(self) -> dict[str, Any]:

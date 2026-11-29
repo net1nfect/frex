@@ -296,6 +296,28 @@ def run_native_explore_task(
             except Exception:
                 LOG.warning("permission audit write failed", exc_info=True)
 
+        checkpoint_path = getattr(explore_config, "checkpoint_path", None)
+        resume = None
+        if checkpoint_path and getattr(explore_config, "resume_from_checkpoint", False):
+            from frex.dispatcher.runtime.checkpoint import (
+                AgentCheckpoint,
+                CheckpointError,
+            )
+
+            try:
+                resume = AgentCheckpoint.load(checkpoint_path)
+            except CheckpointError as exc:
+                # A broken checkpoint is reported, never silently ignored:
+                # restarting from zero could double-spend the engagement.
+                LOG.warning(
+                    "native explore checkpoint invalid project=%s intent=%s error=%s",
+                    project_id,
+                    intent.id,
+                    exc,
+                )
+                best_effort_release(client, project_id, intent.id, worker.name)
+                return "failed"
+
         permission_gate = PermissionGate(
             tier_overrides=getattr(explore_config, "tool_risk_tiers", None),
             approval_handler=cli_approval_handler,
@@ -327,6 +349,8 @@ def run_native_explore_task(
             permission_gate=permission_gate,
             engagement=engagement,
             scope_reporter=unexamined_scope,
+            checkpoint_path=checkpoint_path,
+            resume=resume,
         )
         outcome = AgentLoop(context).run(
             f"Intent: {intent.description}\n\nInvestigate and report via "

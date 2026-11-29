@@ -158,6 +158,11 @@ class ExploreTaskConfig(BaseModel):
     tool_risk_tiers: dict[str, int] | None = None
     # Engagement-level caps shared by the parent loop and subagents.
     engagement: EngagementConfig | None = None
+    # Loop checkpoint: serializable resume cursor written after every
+    # step. resume_from_checkpoint loads it at task start instead of
+    # restarting from zero (messages, step and usage carry over).
+    checkpoint_path: str | None = None
+    resume_from_checkpoint: bool = False
 
 
 class BootstrapTaskConfig(BaseModel):

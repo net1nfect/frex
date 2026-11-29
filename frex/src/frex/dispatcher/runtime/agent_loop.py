@@ -103,6 +103,13 @@ class AgentContext:
     # Returns a human-readable summary of unexamined scope (e.g.
     # "hosts left: db.lab.test, api.lab.test") for the exhaustion report.
     scope_reporter: Callable[[], str] | None = None
+    # --- Checkpoint / resume ---------------------------------------------
+    # Resume state from a previous checkpoint (AgentCheckpoint). The
+    # loop continues from its messages/step/counters instead of starting
+    # over. None starts fresh.
+    resume: Any | None = None
+    # Where to write a checkpoint after each step. None disables it.
+    checkpoint_path: Any | None = None
 
 
 class AgentLoop:
@@ -114,11 +121,29 @@ class AgentLoop:
 
     def run(self, task_prompt: str) -> AgentOutcome:
         started = time.perf_counter()
-        messages: list[dict[str, Any]] = []
-        if self.ctx.system_prompt:
-            # Layer 1: fixed, cacheable between turns.
-            messages.append({"role": "system", "content": self.ctx.system_prompt})
-        messages.append({"role": "user", "content": task_prompt})
+        resume = self.ctx.resume
+        if resume is not None:
+            # Resume: messages already contain the system and task
+            # prompt. Counters continue, never reset.
+            messages = [dict(m) for m in resume.messages]
+            start_step = int(resume.step)
+            tokens_in = int(resume.tokens_in)
+            tokens_out = int(resume.tokens_out)
+            cost = float(resume.cost_usd)
+            tool_calls = int(resume.tool_calls)
+            if self.ctx.engagement is not None and resume.engagement:
+                self.ctx.engagement.apply_snapshot(resume.engagement)
+            self.ctx.on_event("task.resumed", {"step": start_step})
+        else:
+            start_step = 0
+            tokens_in = tokens_out = 0
+            cost = 0.0
+            tool_calls = 0
+            messages = []
+            if self.ctx.system_prompt:
+                # Layer 1: fixed, cacheable between turns.
+                messages.append({"role": "system", "content": self.ctx.system_prompt})
+            messages.append({"role": "user", "content": task_prompt})
         outcome = AgentOutcome(status="failed")
 
         def finish(status: str, **kwargs: Any) -> AgentOutcome:
@@ -137,10 +162,35 @@ class AgentLoop:
             self.ctx.on_event("task.finished", {"status": status})
             return outcome
 
-        tokens_in = tokens_out = cost = tool_calls = step_count = 0
+        step_count = start_step
         self.ctx.on_event("task.started", {"model": self.ctx.model})
 
-        for step in range(self.ctx.budget.max_steps):
+        def save_checkpoint() -> None:
+            if self.ctx.checkpoint_path is None:
+                return
+            try:
+                from frex.dispatcher.runtime.checkpoint import AgentCheckpoint
+
+                AgentCheckpoint(
+                    messages=messages,
+                    step=step_count,
+                    tokens_in=tokens_in,
+                    tokens_out=tokens_out,
+                    cost_usd=cost,
+                    tool_calls=tool_calls,
+                    engagement=(
+                        self.ctx.engagement.snapshot()
+                        if self.ctx.engagement is not None
+                        else None
+                    ),
+                ).save(self.ctx.checkpoint_path)
+            except Exception:
+                # A checkpoint failure must not abort the run — it is
+                # reported for the operator and the loop continues.
+                LOG.warning("checkpoint write failed", exc_info=True)
+                self.ctx.on_event("checkpoint.failed", {"path": str(self.ctx.checkpoint_path)})
+
+        for step in range(start_step, self.ctx.budget.max_steps):
             step_count = step + 1
             if self._cancelled():
                 return finish("cancelled")
@@ -292,6 +342,7 @@ class AgentLoop:
                                 }
                             )
                             tool_calls += 1
+                            save_checkpoint()
                             continue
                         if decision.decision == "ask":
                             approved, approver = gate.resolve_ask(
@@ -314,6 +365,7 @@ class AgentLoop:
                                     }
                                 )
                                 tool_calls += 1
+                                save_checkpoint()
                                 continue
                     self.ctx.on_event(
                         "tool.started", {"tool": call.name, "id": call.id}
@@ -344,10 +396,12 @@ class AgentLoop:
                         }
                     )
                     self._window_messages(messages)
+                    save_checkpoint()
                     if result.terminal:
                         return finish(
                             "completed", result=result.output.get("result")
                         )
+                save_checkpoint()
             elif completion.text is not None:
                 # No tool calls: the model answered in prose instead of
                 # submitting. One nudge to use submit_result, then stop.
@@ -360,6 +414,7 @@ class AgentLoop:
                         ),
                     }
                 )
+                save_checkpoint()
             else:
                 return finish("failed", error="model returned empty response")
 
