@@ -41,6 +41,8 @@ DEFAULT_TOOL_OUTPUT_BUDGETS: dict[str, int] = {
     "submit_action_log": 500,
     "get_fact_detail": 2_000,
     "browser_session": 4_000,
+    "liveness_check": 600,
+    "service_check": 600,
 }
 
 # Structured-wordlist presets for content_discovery. Deliberately small
@@ -468,6 +470,86 @@ TOOLS_SPEC: list[dict[str, Any]] = [
             "required": ["fact_id"],
         },
     },
+    {
+        "name": "run_skill",
+        "is_mutating": False,
+        "description": (
+            "Run a multi-step playbook by name (list available skills in the "
+            "system prompt). Every step still passes the scope guard and the "
+            "permission gate; a denial stops the playbook. Params fill "
+            "{placeholders} in the skill steps."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "skill": {"type": "string"},
+            },
+            "required": ["skill"],
+            "additionalProperties": True,
+        },
+    },
+    {
+        "name": "browser_session",
+        "is_mutating": False,
+        "description": (
+            "Stateful browser automation (Playwright, Chromium headless). "
+            "Actions: open_session(url)->state_id, navigate(state_id,url), "
+            "extract(state_id,mode=text|links|dom), screenshot(state_id), "
+            "click(state_id,selector), fill(state_id,selector,value), "
+            "close_session(state_id). Cookies persist across actions. "
+            "click/fill change page state and require approval."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["open_session", "navigate", "extract", "screenshot",
+                             "click", "fill", "close_session"],
+                },
+                "state_id": {"type": "string"},
+                "url": {"type": "string"},
+                "mode": {"type": "string", "enum": ["text", "links", "dom"]},
+                "selector": {"type": "string"},
+                "value": {"type": "string"},
+                "output_path": {"type": "string"},
+            },
+            "required": ["action"],
+        },
+    },
+    {
+        "name": "liveness_check",
+        "is_mutating": False,
+        "description": (
+            "Cheap HTTP liveness probe: status code, total time and redirect "
+            "target for one URL. Use before deeper crawls to skip dead hosts."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string"},
+                "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 60},
+            },
+            "required": ["url"],
+        },
+    },
+    {
+        "name": "service_check",
+        "is_mutating": False,
+        "description": (
+            "TCP connect check for one host:port from inside the container "
+            "(no banner, no payload). Answers whether the service is listening."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "target": {"type": "string"},
+                "port": {"type": "integer", "minimum": 1, "maximum": 65535},
+                "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 30},
+            },
+            "required": ["target", "port"],
+        },
+    },
 ]
 
 
@@ -791,6 +873,85 @@ class ToolExecutor:
                 output={"error": "invalid_arguments", "message": "result must be an object"},
             )
         return ToolResult(ok=True, output={"result": result}, terminal=True)
+
+    def _tool_liveness_check(self, args: dict[str, Any]) -> ToolResult:
+        url = args.get("url")
+        if not isinstance(url, str) or not url.startswith(("http://", "https://")):
+            return ToolResult(
+                ok=False,
+                output={"error": "invalid_arguments", "message": "url must be http(s)"},
+            )
+        timeout = args.get("timeout_seconds", 10)
+        if not isinstance(timeout, int) or not 1 <= timeout <= 60:
+            timeout = 10
+        returncode, stdout, stderr = self._exec(
+            [
+                "curl", "-sS", "-o", "/dev/null", "-m", str(timeout),
+                "-w", "%{http_code} %{time_total} %{redirect_url}", url,
+            ],
+            timeout_seconds=timeout,
+        )
+        parts = stdout.strip().split(maxsplit=2)
+        status_code = parts[0] if parts else ""
+        try:
+            elapsed = float(parts[1]) if len(parts) > 1 else None
+        except ValueError:
+            elapsed = None
+        redirect = parts[2].strip() if len(parts) > 2 else ""
+        return ToolResult(
+            ok=returncode == 0,
+            output={
+                "url": url,
+                "status_code": status_code,
+                "alive": bool(status_code) and status_code != "000",
+                "time_seconds": elapsed,
+                "redirect": redirect or None,
+                **(
+                    {"error": self._output("liveness_check", stderr)}
+                    if returncode != 0 and stderr
+                    else {}
+                ),
+            },
+        )
+
+    def _tool_service_check(self, args: dict[str, Any]) -> ToolResult:
+        target = args.get("target")
+        if not isinstance(target, str) or not target.strip():
+            return ToolResult(
+                ok=False,
+                output={"error": "invalid_arguments", "message": "target is required"},
+            )
+        port = args.get("port")
+        if not isinstance(port, int) or not 1 <= port <= 65535:
+            return ToolResult(
+                ok=False,
+                output={"error": "invalid_arguments", "message": "port must be 1-65535"},
+            )
+        timeout = args.get("timeout_seconds", 5)
+        if not isinstance(timeout, int) or not 1 <= timeout <= 30:
+            timeout = 5
+        returncode, stdout, stderr = self._exec(
+            ["ncat", "-z", "-v", "-w", str(timeout), target, str(port)],
+            timeout_seconds=timeout + 5,
+        )
+        if returncode == 127:
+            return ToolResult(
+                ok=False,
+                output={
+                    "error": "unavailable",
+                    "message": "ncat is not installed in this worker image",
+                },
+            )
+        return ToolResult(
+            ok=True,
+            output={
+                "target": target,
+                "port": port,
+                "reachable": returncode == 0,
+                "exit_code": returncode,
+                "output": self._output("service_check", (stdout + stderr).strip()),
+            },
+        )
 
     # ------------------------------------------------------------------
     # Structured tools: small JSON outputs, executed in the container.

@@ -249,7 +249,7 @@ cp ~/.local/share/frex/frex.db ~/.local/share/frex/frex.db.bak
 
 Facts are hypotheses until something verifies them. The dispatcher can
 replay evidence in a fresh container and flip statuses automatically —
-see `docs/dev/evidence-verify.md · docs/dev/native-runtime.md`. Schema v4 migrates automatically on
+see `docs/dev/evidence-verify.md · docs/en/native-runtime.md`. Schema v4 migrates automatically on
 server start.
 
 ### Manual
