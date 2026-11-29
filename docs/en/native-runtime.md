@@ -100,6 +100,56 @@ answer (no `submit_result` call) gets one nudge, then the loop ends.
 - **Ingest**: `frex ingest --type nmap|nuclei --file <output>` fills
   the graph from tool output without an LLM (facts are born verified).
 
+## Hardening (v0.5)
+
+Four layers sit between the model and the target. None of them depend
+on model output: they are code.
+
+- **Permission gate** (`runtime/permissions.py`) — separate from the
+  scope guard. Tiers: 0 auto, 1 auto+logged, 2 approval per session,
+  3 approval per action (no cache). Unknown tools default to tier 3
+  (fail-closed); a tier-2/3 tool without an approval channel is a
+  DENY. Config (`tool_risk_tiers`) can only raise a tier, never lower
+  tier 3. Every decision is appended as a `kind=action_log` fact.
+- **Skills** (`runtime/skills.py`) — markdown + YAML playbooks. Steps
+  run through the SAME executor and gate as manual calls; a DENY stops
+  the playbook. Stop conditions are evaluated in code, not by the model.
+- **Browser sessions** (`runtime/browser.py`) — stateful Playwright
+  actions: `open_session`, `navigate`, `extract`, `screenshot`,
+  `click`, `fill`, `close_session`. The scope guard re-checks every
+  URL, so a session cannot drift out of scope mid-flow. `click`/`fill`
+  are tier 2. Backend is optional (`uv sync --extra browser`) and
+  reuses an existing Chromium (`FREX_CHROMIUM_EXECUTABLE`).
+- **Engagement budget** (`runtime/engagement.py`) — shared ledger:
+  `max_total_tool_calls`, `max_wall_clock_minutes`,
+  `max_estimated_cost_usd`. The loop checks it before every model
+  call; on a trip it stops and reports the remaining caps plus
+  unexamined scoped hosts (`engagement.exhausted`).
+- **Fan-out** (`runtime/fanout.py`) — one child loop per host, each
+  with a derived per-host sub-budget that charges the parent. Facts
+  post to one central sink; unreached hosts are reported.
+- **Checkpoint/resume** (`runtime/checkpoint.py`) — atomic JSON
+  cursor (messages, step, usage, ledger). Written after every tool
+  response. Resume continues counters and never re-adds the system or
+  task prompt.
+
+Config sketch:
+
+```yaml
+tasks:
+  explore:
+    native: true
+    tools_enabled: [http_probe, crawl_site, browser_session, submit_result]
+    tool_risk_tiers:
+      crawl_site: 1
+    engagement:
+      max_total_tool_calls: 200
+      max_wall_clock_minutes: 45
+      max_estimated_cost_usd: 3.0
+    checkpoint_path: /tmp/frex/engagement-checkpoint.json
+    resume_from_checkpoint: true
+```
+
 ## Live verification (2026-11-27)
 
 Native explore ran end-to-end through the 9router OpenAI-compatible

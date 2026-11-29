@@ -144,6 +144,11 @@ Frex v0.4 is a realtime red teaming engine. What is in the tree today
 - **Operations layer** — scope guard, risk approval gate, budget
   ceilings, resource locks, encrypted secret refs, and tool-output
   ingestors (`frex ingest`).
+- **Hardening (v0.5)** — risk-tiered permission gate independent of
+  the model, per-step gated skills, stateful browser sessions with
+  per-navigate scope re-check, an engagement ledger (tool calls / wall
+  clock / cost) shared with per-host subagents, atomic checkpoint and
+  resume. See `docs/en/native-runtime.md#hardening-v05`.
 - **Benchmark harness** — `frex/bench/` runs lab scenarios with a
   referee-verified goal and compares models on time-to-goal, verified
   facts, and cost.

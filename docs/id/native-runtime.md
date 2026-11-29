@@ -98,6 +98,58 @@ loop berakhir.
 - Container E2E lulus lokal pada 2026-11-27; CI masih opt-in
   (`FREX_E2E=1`) karena image worker berukuran 15 GB.
 
+## Pengerasan (v0.5)
+
+Empat lapisan diletakkan antara model dan target. Tidak satu pun
+bergantung pada output model — semuanya kode.
+
+- **Permission gate** (`runtime/permissions.py`) — terpisah dari scope
+  guard. Tier: 0 otomatis, 1 otomatis+log, 2 approval per sesi, 3
+  approval per aksi (tanpa cache). Tool tak dikenal default tier 3
+  (fail-closed); tool tier 2/3 tanpa kanal approval = DENY. Konfigurasi
+  (`tool_risk_tiers`) hanya bisa menaikkan tier, tidak menurunkan tier
+  3. Setiap keputusan dicatat sebagai fact `kind=action_log`.
+- **Skills** (`runtime/skills.py`) — playbook markdown + YAML. Setiap
+  langkah lewat executor dan gate yang SAMA dengan panggilan manual;
+  DENY menghentikan playbook. Stop condition dievaluasi di kode, bukan
+  oleh model.
+- **Browser session** (`runtime/browser.py`) — aksi Playwright stateful:
+  `open_session`, `navigate`, `extract`, `screenshot`, `click`, `fill`,
+  `close_session`. Scope guard memeriksa ULANG setiap URL, jadi sesi
+  tidak bisa keluar scope di tengah alur. `click`/`fill` tier 2. Backend
+  opsional (`uv sync --extra browser`) dan memakai Chromium yang sudah
+  ada (`FREX_CHROMIUM_EXECUTABLE`).
+- **Engagement budget** (`runtime/engagement.py`) — ledger bersama:
+  `max_total_tool_calls`, `max_wall_clock_minutes`,
+  `max_estimated_cost_usd`. Loop memeriksanya sebelum setiap panggilan
+  model; saat batas tercapai loop berhenti dan melaporkan sisa batas
+  serta host dalam scope yang belum diperiksa
+  (`engagement.exhausted`).
+- **Fan-out** (`runtime/fanout.py`) — satu loop anak per host, masing-
+  masing dengan sub-budget turunan yang membebankan parent. Fact dikirim
+  ke satu sink pusat; host yang tak terjangkau dilaporkan.
+- **Checkpoint/resume** (`runtime/checkpoint.py`) — cursor JSON atomik
+  (messages, step, usage, ledger). Ditulis setelah setiap respons tool.
+  Resume melanjutkan counter dan tidak menambahkan ulang system/task
+  prompt.
+
+Sketsa konfigurasi:
+
+```yaml
+tasks:
+  explore:
+    native: true
+    tools_enabled: [http_probe, crawl_site, browser_session, submit_result]
+    tool_risk_tiers:
+      crawl_site: 1
+    engagement:
+      max_total_tool_calls: 200
+      max_wall_clock_minutes: 45
+      max_estimated_cost_usd: 3.0
+    checkpoint_path: /tmp/frex/engagement-checkpoint.json
+    resume_from_checkpoint: true
+```
+
 ## Verifikasi live (2026-11-27)
 
 Native explore dijalankan end-to-end lewat gateway OpenAI-compatible
