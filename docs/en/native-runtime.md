@@ -74,7 +74,7 @@ answer (no `submit_result` call) gets one nudge, then the loop ends.
 ## MVP limitations
 
 - Interactive sessions (reverse shell, SSH) are not supported by tools
-  yet.
+  yet. Stateful browser sessions (`browser_session`) cover web flows.
 - `submit_result` is required: the loop does not accept a prose final
   answer.
 - Scope checking is pluggable; real operational policy is defined in
